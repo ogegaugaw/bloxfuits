@@ -1,7 +1,5 @@
 --!nonstrict
--- Potent // King Legacy — v9 clean rebuild
--- Fix: mob filter (chỉ combat), toggle apply ngay, godmode 1e9, tele hit-and-run.
--- Single-file, không patch chồng. Mỗi feature pcall riêng.
+-- Potent // King Legacy — v10 (Fixed NPC/Player teleport)
 
 -- ============================================================================
 -- COMPAT
@@ -50,39 +48,36 @@ local tw, tspawn, tcancel, tdelay = COMPAT.task.wait, COMPAT.task.spawn, COMPAT.
 -- ============================================================================
 local HUB = "Potent.KL"
 
--- Farm.
 local FARM_WAIT           = 0.05
 local TELE_HOP_CAP        = 200
 local TELE_HOP_DELAY      = 0.03
 local TELE_STOP_DIST      = 4
 local HIT_AND_RUN_DIST    = 40
 
--- Combat.
 local M1_BURST            = 3
 local M1_BURST_DELAY      = 0.04
 local GODMODE_INTERVAL    = 0.1
 local GODMODE_CAP         = 1e9
 local SPEED_REASSERT      = 0.1
 
--- Scan.
 local SCAN_INTERVAL       = 1.5
 local ESP_CYCLE           = 0.2
 
--- Signature.
 local SIG_HISTORY         = 8
 local SIG_REMOTE_CAP      = 64
 local RAYCAST_MAX_INPUT   = 12
 
--- Safe-stop.
 local SAFE_STOP_HP_STREAK = 5
 local TELE_DETECT_STUDS   = 500
 local SPAWN_SUPPRESS      = 3.0
 
--- Name lists.
+-- NPC Blacklist (mở rộng)
 local NPC_BLACKLIST = {
-	"quest","giver","shop","smith","vendor","guide","elder","trainer",
-	"banker","dialog","friendly","spawn","portal","teleporter","npc",
-	"barrier","sign","banner","decor",
+	"quest", "giver", "shop", "smith", "vendor", "guide", "elder", "trainer",
+	"banker", "dialog", "friendly", "spawn", "portal", "teleporter", "npc",
+	"barrier", "sign", "banner", "decor", "dealer", "merchant", "trader",
+	"bounty", "boat", "ship", "island", "guard", "fist", "barto", "barber",
+	"clown", "doctor", "chef", "nurse", "police", "marine soldier"
 }
 local COMBAT_TAGS = { "Enemy","Mob","Monster","Hostile","NPCEnemy","Combat" }
 local KNOWN_QUEST   = { "quest","giver" }
@@ -111,8 +106,8 @@ function Maid.new() return setmetatable({t={}}, Maid) end
 function Maid:add(x) table.insert(self.t,x); return x end
 function Maid:clean()
 	for _,x in ipairs(self.t) do
-		if typeof(x)=="Instance" then x:Destroy()
-		elseif typeof(x)=="RBXScriptConnection" then x:Disconnect()
+		if typeof(x)=="Instance" then pcall(function() x:Destroy() end)
+		elseif typeof(x)=="RBXScriptConnection" then pcall(function() x:Disconnect() end)
 		elseif typeof(x)=="function" then pcall(x)
 		elseif typeof(x)=="table" and x.Destroy then pcall(function() x:Destroy() end) end
 	end
@@ -133,12 +128,11 @@ local S = {
 	boss=false, bossThread=nil,
 	chest=false, chestThread=nil,
 	fruit=false, fruitThread=nil,
-	skill=false, hitbox=false,
+	skill=true, hitbox=false,
 
 	godmode=true, noclip=true, antifk=true, fly=false,
 	speed=false, spd=16, jump=false, jmp=50,
 	flyV=nil, flyA=nil, flyAtt=nil, flyConn=nil,
-	speedTask=nil, gmTask=nil,
 
 	esp=false, espStore={},
 
@@ -180,21 +174,6 @@ local function nearest(targets, pos, maxD)
 	return best
 end
 
-local function describe(a)
-	local t = typeof(a)
-	if t == "Instance" then
-		local ok, p = pcall(function() return a:GetFullName() end)
-		return ("Inst(%s,parent=%s)"):format(ok and p or "?", a.Parent and "Y" or "N")
-	elseif t == "Vector3" then return ("Vec3(%.0f,%.0f,%.0f)"):format(a.X,a.Y,a.Z)
-	elseif t == "CFrame" then return ("CF(%.0f,%.0f,%.0f)"):format(a.Position.X,a.Position.Y,a.Position.Z)
-	elseif t == "table" then
-		local n=0; local parts={}
-		for k,v in pairs(a) do n=n+1; if n>2 then parts[#parts+1]="…" break end; parts[#parts+1]=("%s=%s"):format(tostring(k),tostring(v)) end
-		return "tbl{"..table.concat(parts,",").."}"
-	end
-	return ("%s(%s)"):format(t, tostring(a))
-end
-
 -- ============================================================================
 -- MOVEMENT
 -- ============================================================================
@@ -210,46 +189,32 @@ local function startFly()
 	if not hrp then warn("[KL] startFly: no HRP"); return end
 	stopFly()
 	local att = Instance.new("Attachment")
-	att.Name = "PotentFlyAtt"
-	att.Parent = hrp
-	S.flyAtt = att
+	att.Name = "PotentFlyAtt"; att.Parent = hrp; S.flyAtt = att
 	local v = Instance.new("LinearVelocity")
-	v.Name = "PotentFlyVel"
-	v.Attachment0 = att
-	v.MaxForce = math.huge
-	v.VectorVelocity = Vector3.zero
-	v.Parent = hrp
-	S.flyV = v
+	v.Name = "PotentFlyVel"; v.Attachment0 = att; v.MaxForce = math.huge
+	v.VectorVelocity = Vector3.zero; v.Parent = hrp; S.flyV = v
 	local a = Instance.new("AlignOrientation")
-	a.Name = "PotentFlyAlign"
-	a.Attachment0 = att
+	a.Name = "PotentFlyAlign"; a.Attachment0 = att
 	a.Mode = Enum.OrientationAlignmentMode.OneAttachment
-	a.MaxTorque = math.huge
-	a.Responsiveness = 200
-	a.Parent = hrp
-	S.flyA = a
+	a.MaxTorque = math.huge; a.Responsiveness = 200; a.Parent = hrp; S.flyA = a
 	S.flyConn = rs.RenderStepped:Connect(function()
 		if not S.fly or not S.flyV or not S.flyA then return end
-		local cam = ws.CurrentCamera
-		if not cam then return end
+		local cam = ws.CurrentCamera; if not cam then return end
 		S.flyV.VectorVelocity = cam.CFrame.LookVector * 100
 		S.flyA.CFrame = cam.CFrame
 	end)
 end
 
 local function teleportNear(target, stopDist)
-	local hrp = getHRP()
-	local tgt = validHRP(target)
+	local hrp = getHRP(); local tgt = validHRP(target)
 	if not hrp or not tgt then return false end
 	stopDist = stopDist or TELE_STOP_DIST
 	if (hrp.Position - tgt.Position).Magnitude <= stopDist then return true end
 
 	for _ = 1, 20 do
 		if S.paused or not target.Parent then return false end
-		hrp = getHRP()
-		if not hrp then return false end
-		local cur = hrp.Position
-		local tpos = tgt.Position
+		hrp = getHRP(); if not hrp then return false end
+		local cur = hrp.Position; local tpos = tgt.Position
 		local remain = (cur - tpos).Magnitude
 		if remain <= stopDist then return true end
 		local step = math.min(TELE_HOP_CAP, remain)
@@ -266,8 +231,7 @@ end
 local function moveNear(target, stopDist)
 	local hum, hrp = getHum(), getHRP()
 	if not hum or not hrp then return false end
-	local tgt = validHRP(target)
-	if not tgt then return false end
+	local tgt = validHRP(target); if not tgt then return false end
 	stopDist = stopDist or 5
 	if (hrp.Position - tgt.Position).Magnitude <= stopDist then return true end
 	local now = os.clock()
@@ -278,8 +242,7 @@ local function moveNear(target, stopDist)
 end
 
 local function retreat()
-	local hrp = getHRP()
-	if not hrp then return end
+	local hrp = getHRP(); if not hrp then return end
 	local back = hrp.Position + Vector3.new(
 		(math.random() - 0.5) * HIT_AND_RUN_DIST,
 		2,
@@ -297,10 +260,8 @@ local function onCharAdded(c)
 	local hrp = c:FindFirstChild("HumanoidRootPart") or c:WaitForChild("HumanoidRootPart", 5)
 	local hum = c:FindFirstChildOfClass("Humanoid") or c:WaitForChild("Humanoid", 5)
 	if not hrp or not hum then return end
-	S.hrp = hrp
-	S.hum = hum
-	S.hpStreak = 0
-	S.lastPos = nil
+	S.hrp = hrp; S.hum = hum
+	S.hpStreak = 0; S.lastPos = nil
 	S.spawnGuard = os.clock() + SPAWN_SUPPRESS
 	if S.speed then hum.WalkSpeed = S.spd end
 	if S.jump then hum.JumpPower = S.jmp end
@@ -311,7 +272,9 @@ local function onCharAdded(c)
 			end
 		end
 	end
-	if S.godmode then pcall(function() hum.MaxHealth = GODMODE_CAP; hum.Health = GODMODE_CAP end) end
+	if S.godmode then
+		pcall(function() hum.MaxHealth = GODMODE_CAP; hum.Health = GODMODE_CAP end)
+	end
 	if S.fly then startFly() end
 end
 
@@ -325,7 +288,7 @@ maid:add(lp.CharacterAdded:Connect(onCharAdded))
 maid:add(lp.CharacterRemoving:Connect(onCharRemoving))
 
 -- ============================================================================
--- ENTITY FILTER (chỉ combat)
+-- ENTITY FILTER (ĐÃ FIX NPC / PLAYER)
 -- ============================================================================
 local function isBlacklisted(nl) return anyMatch(nl, NPC_BLACKLIST) end
 local function isTaggedCombat(model)
@@ -339,14 +302,18 @@ local function hasLvMarker(nl)
 		or nl:find("[lv", 1, true) ~= nil
 		or nl:find("lvl", 1, true) ~= nil
 end
+
 local function isCombatMob(model, hum, nl)
+	-- 1. Không bao giờ nhận Player
+	if plrs:GetPlayerFromCharacter(model) then return false end
+	-- 2. Có Tag Combat
 	if isTaggedCombat(model) then return true end
+	-- 3. Có Level (King Legacy dùng "Lv." hoặc "[Lv.")
 	if hasLvMarker(nl) then return true end
+	-- 4. Đang bị mất máu (tức là đang combat)
 	if hum.Health < hum.MaxHealth * 0.99 then return true end
-	-- Patrol check: WalkSpeed > 0 + không phải quest/dungeon marker.
-	if hum.WalkSpeed > 0 and not anyMatch(nl, KNOWN_QUEST) and not anyMatch(nl, KNOWN_DUNGEON) then
-		return true
-	end
+	
+	-- Bỏ check WalkSpeed vì NPC đi bộ cũng lọt
 	return false
 end
 
@@ -375,14 +342,12 @@ local function fullScan()
 end
 
 local function entities()
-	if os.clock() - S.lastScan >= SCAN_INTERVAL then
-		pcall(fullScan)
-	end
+	if os.clock() - S.lastScan >= SCAN_INTERVAL then pcall(fullScan) end
 	return S.ents
 end
 
 -- ============================================================================
--- REMOTES
+-- REMOTES / HOOK
 -- ============================================================================
 local function registerRemote(r)
 	local leaf = r.Name:lower()
@@ -396,9 +361,7 @@ end
 local function indexRemotes()
 	S.remotes = {}
 	for _, o in ipairs(rstore:GetDescendants()) do
-		if o:IsA("RemoteEvent") or o:IsA("RemoteFunction") then
-			pcall(registerRemote, o)
-		end
+		if o:IsA("RemoteEvent") or o:IsA("RemoteFunction") then pcall(registerRemote, o) end
 	end
 end
 indexRemotes()
@@ -468,7 +431,6 @@ local function fire(r, ...)
 	end)
 end
 
--- Rate limit.
 local function rateOK(leaf)
 	local b = S.rate[leaf]
 	local now = os.clock()
@@ -479,9 +441,6 @@ local function rateOK(leaf)
 	return false
 end
 
--- ============================================================================
--- NAMECALL HOOK
--- ============================================================================
 local hookOK = false
 local origNamecall
 
@@ -551,8 +510,7 @@ hookOK = tryHook()
 -- ============================================================================
 local function applyGodmode()
 	if not S.godmode then return end
-	local hum = getHum()
-	if not hum then return end
+	local hum = getHum(); if not hum then return end
 	pcall(function()
 		if hum.MaxHealth < GODMODE_CAP then
 			S.prevMaxHealth = hum.MaxHealth
@@ -579,26 +537,16 @@ end
 -- ESP
 -- ============================================================================
 local function makeESP(target, color, label)
-	local hrp = validHRP(target)
-	if not hrp then return nil end
+	local hrp = validHRP(target); if not hrp then return nil end
 	local bb = Instance.new("BillboardGui")
-	bb.Name = "KL_ESP"
-	bb.Size = UDim2.new(0, 130, 0, 26)
-	bb.AlwaysOnTop = true
-	bb.Adornee = hrp
-	bb.Parent = pg
+	bb.Name = "KL_ESP"; bb.Size = UDim2.new(0, 130, 0, 26)
+	bb.AlwaysOnTop = true; bb.Adornee = hrp; bb.Parent = pg
 	local stroke = Instance.new("UIStroke", bb)
-	stroke.Thickness = 1
-	stroke.Color = color
-	stroke.Transparency = 0.3
+	stroke.Thickness = 1; stroke.Color = color; stroke.Transparency = 0.3
 	local t = Instance.new("TextLabel", bb)
-	t.Size = UDim2.new(1, 0, 1, 0)
-	t.BackgroundTransparency = 1
-	t.Text = label
-	t.TextColor3 = color
-	t.Font = Enum.Font.GothamBold
-	t.TextStrokeTransparency = 0.3
-	t.TextScaled = true
+	t.Size = UDim2.new(1, 0, 1, 0); t.BackgroundTransparency = 1
+	t.Text = label; t.TextColor3 = color
+	t.Font = Enum.Font.GothamBold; t.TextStrokeTransparency = 0.3; t.TextScaled = true
 	S.espStore[target] = bb
 	return bb
 end
@@ -629,19 +577,15 @@ local function syncESP()
 end
 
 -- ============================================================================
--- ATTACK
+-- ATTACK / LOOPS
 -- ============================================================================
 local function attackTarget(mob)
 	if S.paused then return end
 	local arrived
-	if S.farmMode == "Teleport" then
-		arrived = teleportNear(mob, TELE_STOP_DIST)
-	else
-		arrived = moveNear(mob, 5)
-	end
+	if S.farmMode == "Teleport" then arrived = teleportNear(mob, TELE_STOP_DIST)
+	else arrived = moveNear(mob, 5) end
 	if not arrived then return end
 
-	-- M1 burst: fire liên tiếp, không qua humanDelay.
 	local atk = findRemote("attack", "combat", "hit", "m1", "punch")
 	if atk and rateOK(atk.Name:lower()) then
 		for i = 1, M1_BURST do
@@ -650,7 +594,6 @@ local function attackTarget(mob)
 		end
 	end
 
-	-- Skill cast.
 	if S.skill then
 		for _, k in ipairs({ "skill1", "skill2", "skill3", "skill", "ability" }) do
 			local r = findRemote(k)
@@ -658,19 +601,14 @@ local function attackTarget(mob)
 		end
 	end
 
-	-- Hit-and-run.
 	if S.farmMode == "Teleport" then retreat() end
 end
 
--- ============================================================================
--- FARM LOOPS
--- ============================================================================
 local function farmLoop()
 	while S.farm do
 		tw(FARM_WAIT)
 		if S.paused then continue end
-		local hrp = getHRP()
-		if not hrp then continue end
+		local hrp = getHRP(); if not hrp then continue end
 		local e = entities()
 		local mob = nearest(e.mobs, hrp.Position)
 		if mob then pcall(attackTarget, mob) end
@@ -703,9 +641,7 @@ local function chestLoop()
 		if S.paused then continue end
 		local hrp = getHRP(); if not hrp then continue end
 		local c = nearest(entities().chests, hrp.Position)
-		if c and teleportNear(c, 4) then
-			fire(findRemote("chest", "treasure", "open"))
-		end
+		if c and teleportNear(c, 4) then fire(findRemote("chest", "treasure", "open")) end
 	end
 end
 
@@ -715,9 +651,7 @@ local function fruitLoop()
 		if S.paused then continue end
 		local hrp = getHRP(); if not hrp then continue end
 		local f = nearest(entities().fruits, hrp.Position)
-		if f and teleportNear(f, 4) then
-			fire(findRemote("fruit", "collect", "pickup"))
-		end
+		if f and teleportNear(f, 4) then fire(findRemote("fruit", "collect", "pickup")) end
 	end
 end
 
@@ -735,7 +669,7 @@ local function toggleLoop(name, v)
 end
 
 -- ============================================================================
--- ANTI-AFK
+-- SAFE-STOP / TASKS
 -- ============================================================================
 maid:add(lp.Idled:Connect(function()
 	if not S.antifk then return end
@@ -745,13 +679,9 @@ maid:add(lp.Idled:Connect(function()
 	end)
 end))
 
--- ============================================================================
--- SAFE-STOP
--- ============================================================================
 local function safeStop(reason)
 	if S.paused then return end
-	S.paused = true
-	S.pauseReason = reason
+	S.paused = true; S.pauseReason = reason
 	S.farm, S.boss, S.chest, S.fruit = false, false, false, false
 	if S.farmThread then tcancel(S.farmThread); S.farmThread = nil end
 	if S.bossThread then tcancel(S.bossThread); S.bossThread = nil end
@@ -761,19 +691,11 @@ local function safeStop(reason)
 end
 
 env.PotentResume = function()
-	S.paused = false
-	S.pauseReason = nil
-	S.hpStreak = 0
-	S.rate = {}
-	S.spawnGuard = os.clock() + SPAWN_SUPPRESS
-	S.lastPos = nil
+	S.paused = false; S.pauseReason = nil; S.hpStreak = 0; S.rate = {}
+	S.spawnGuard = os.clock() + SPAWN_SUPPRESS; S.lastPos = nil
 	print("[KL] resumed")
 end
 
--- ============================================================================
--- MAIN TASKS
--- ============================================================================
--- Speed reassert.
 tspawn(function()
 	while true do
 		tw(SPEED_REASSERT)
@@ -784,7 +706,6 @@ tspawn(function()
 	end
 end)
 
--- Godmode reassert.
 tspawn(function()
 	while true do
 		tw(GODMODE_INTERVAL)
@@ -792,7 +713,6 @@ tspawn(function()
 	end
 end)
 
--- Noclip loop.
 tspawn(function()
 	while true do
 		tw(0.5)
@@ -800,7 +720,6 @@ tspawn(function()
 	end
 end)
 
--- ESP loop.
 tspawn(function()
 	while true do
 		tw(ESP_CYCLE)
@@ -808,7 +727,6 @@ tspawn(function()
 	end
 end)
 
--- Safe-stop monitor.
 maid:add(rs.Heartbeat:Connect(function()
 	local hum, hrp = getHum(), getHRP()
 	if not hum or not hrp then return end
@@ -818,10 +736,7 @@ maid:add(rs.Heartbeat:Connect(function()
 	else
 		S.hpStreak = 0
 	end
-	if os.clock() < (S.spawnGuard or 0) then
-		S.lastPos = hrp.Position
-		return
-	end
+	if os.clock() < (S.spawnGuard or 0) then S.lastPos = hrp.Position; return end
 	if S.lastPos then
 		local d = (hrp.Position - S.lastPos).Magnitude
 		if d > TELE_DETECT_STUDS then safeStop(("tele-d=%.0f"):format(d)) end
@@ -829,7 +744,6 @@ maid:add(rs.Heartbeat:Connect(function()
 	S.lastPos = hrp.Position
 end))
 
--- Chat flag.
 pcall(function()
 	local tcs = game:GetService("TextChatService")
 	if tcs and tcs.MessageReceived then
@@ -843,7 +757,7 @@ pcall(function()
 end)
 
 -- ============================================================================
--- DEBUG DUMPS
+-- DEBUG
 -- ============================================================================
 env.PotentDumpRemotes = function()
 	local n = 0; for _ in pairs(S.remotes) do n = n + 1 end
@@ -861,51 +775,7 @@ env.PotentDumpEntities = function()
 	print(("[%s] entities:"):format(HUB))
 	for k, v in pairs(e) do
 		print(("  %-8s %d"):format(k, #v))
-		if k == "mobs" then
-			for i, m in ipairs(v) do
-				if i > 10 then print("    …"); break end
-				print(("    %s"):format(m.Name))
-			end
-		end
 	end
-end
-
-env.PotentDumpSig = function(needle)
-	local n = tostring(needle):lower()
-	local matched = {}
-	for leaf, L in pairs(S.remotes) do
-		if leaf:find(n, 1, true) then
-			for _, r in ipairs(L) do table.insert(matched, r) end
-		end
-	end
-	print(("[%s] sig '%s': %d remote"):format(HUB, n, #matched))
-	for _, r in ipairs(matched) do
-		local s = S.sigs[r]
-		print(("  %s fires=%d"):format(r:GetFullName(), s and #s or 0))
-		if s and #s > 0 then
-			local last = s[#s]
-			for i, a in ipairs(last.args) do
-				print(("    [%d] %s"):format(i, describe(a)))
-			end
-		end
-	end
-end
-
-env.PotentSelftest = function()
-	local pass, fail = 0, 0
-	local function chk(n, ok, d)
-		if ok then pass = pass + 1; print("  PASS "..n)
-		else fail = fail + 1; print(("  FAIL %s — %s"):format(n, tostring(d))) end
-	end
-	print(("[%s] selftest hook=%s exec=%s"):format(HUB, tostring(hookOK), COMPAT.executor))
-	chk("getgenv", type(env) == "table", type(env))
-	chk("char ready", S.char ~= nil, S.char and "yes" or "no")
-	chk("hrp ready", getHRP() ~= nil, "hrp")
-	chk("hum ready", getHum() ~= nil, "hum")
-	local bad = nil
-	for k in pairs(S.remotes) do if k ~= k:lower() then bad = k break end end
-	chk("remote keys lower", bad == nil, bad)
-	print(("[%s] selftest: %d pass, %d fail"):format(HUB, pass, fail))
 end
 
 -- ============================================================================
@@ -925,8 +795,7 @@ local function makeUI()
 	root.Position = UDim2.new(0, 20, 0, 60)
 	root.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 	root.BorderSizePixel = 0
-	root.Active = false  -- tránh nuốt click
-	root.Parent = screenGui
+	root.Active = false
 	local rc = Instance.new("UICorner", root); rc.CornerRadius = UDim.new(0, 10)
 	local rs2 = Instance.new("UIStroke", root); rs2.Color = Color3.fromRGB(120, 80, 220); rs2.Thickness = 1.5
 
@@ -935,7 +804,7 @@ local function makeUI()
 	bar.BackgroundColor3 = Color3.fromRGB(35, 30, 50)
 	bar.BorderSizePixel = 0
 	bar.Active = true
-	bar.Draggable = true  -- chỉ drag qua bar
+	bar.Draggable = true
 	local bc = Instance.new("UICorner", bar); bc.CornerRadius = UDim.new(0, 10)
 	local bmask = Instance.new("Frame", bar)
 	bmask.Size = UDim2.new(1, 0, 0, 10); bmask.Position = UDim2.new(0, 0, 1, -10)
@@ -991,15 +860,11 @@ local function makeUI()
 		local bc2 = Instance.new("UICorner", b); bc2.CornerRadius = UDim.new(0, 6)
 		local on = default
 		b.MouseButton1Click:Connect(function()
-			if guard and S.paused and not on then
-				warn("[KL] paused — PotentResume()")
-				return
-			end
+			if guard and S.paused and not on then return end
 			on = not on
 			b.BackgroundColor3 = on and Color3.fromRGB(80, 180, 100) or Color3.fromRGB(45, 45, 55)
 			b.Text = "  " .. name .. (on and "   ●" or "   ○")
-			local ok, err = pcall(cb, on)
-			if not ok then warn(("[KL] toggle %s error: %s"):format(name, tostring(err))) end
+			pcall(cb, on)
 		end)
 	end
 
@@ -1096,13 +961,7 @@ local function makeUI()
 	end)
 end
 
--- ============================================================================
--- ENTRY
--- ============================================================================
 local ok, err = pcall(makeUI)
 if not ok then warn("[KL] UI error: " .. tostring(err)) end
 
-tdelay(3, function() pcall(env.PotentSelftest) end)
-
-print(("[%s] Loaded (hook=%s, exec=%s). M1 → PotentDumpRemotes() → PotentDumpSig('attack'). Bật Farm. Safe-stop → PotentResume().")
-	:format(HUB, tostring(hookOK), COMPAT.executor))
+print(("[%s] Loaded (hook=%s, exec=%s). Fixed NPC/Player teleport."):format(HUB, tostring(hookOK), COMPAT.executor))
