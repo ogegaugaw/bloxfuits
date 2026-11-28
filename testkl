@@ -1,0 +1,1265 @@
+--!nonstrict
+-- Potent Operator // King Legacy — Full Consolidated (patches 1..6.1)
+-- Cross-executor (DeltaX/Wave/Synapse Z/Potassium/Krnl/Fluxus/AWP/Codex/Arceus).
+-- Client-side risk reduction only — no AC bypass. Read README-style notes at bottom.
+
+-- ============================================================================
+-- COMPAT LAYER (patch 6 + 6.1)
+-- ============================================================================
+local COMPAT = {}
+COMPAT.executor = (function()
+	local ok, name = pcall(function() return identifyexecutor() end)
+	if ok and type(name) == "string" then return name end
+	return "unknown"
+end)()
+
+COMPAT.newcclosureSource = "identity"
+COMPAT.newcclosure = (function()
+	if type(newcclosure) == "function" then
+		local ok = pcall(function()
+			local fn = newcclosure(function() end)
+			if type(fn) ~= "function" then error("not a function") end
+			fn()
+		end)
+		if ok then
+			COMPAT.newcclosureSource = "native newcclosure"
+			return newcclosure
+		end
+		COMPAT.newcclosureSource = "newcclosure present but wrap failed → identity"
+	end
+	return function(fn) return fn end
+end)()
+
+COMPAT.getgenv = (function()
+	if type(getgenv) == "function" then
+		local ok, env = pcall(getgenv)
+		if ok and type(env) == "table" then return getgenv end
+	end
+	if type(getfenv) == "function" then
+		local ok, env = pcall(getfenv)
+		if ok and type(env) == "table" then return function() return env end end
+	end
+	return function() return _G end
+end)()
+
+COMPAT.gethui = (function()
+	if type(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then return gethui end
+	end
+	return function()
+		return game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui", 10)
+	end
+end)()
+
+COMPAT.task = (function()
+	local T = {}
+	if type(task) == "table" and type(task.wait) == "function" and type(task.spawn) == "function" then
+		T.wait   = task.wait
+		T.spawn  = task.spawn
+		T.cancel = type(task.cancel) == "function" and task.cancel or function() end
+		T.delay  = type(task.delay) == "function" and task.delay
+			or function(t, f) return T.spawn(function() T.wait(t); f() end) end
+		T.source = "native task"
+		return T
+	end
+	local function safeGlobal(name)
+		local ok, v = pcall(function() return rawget(getfenv(0), name) end)
+		if ok and v ~= nil then return v end
+		return _G[name]
+	end
+	local g_wait  = safeGlobal("wait")
+	local g_spawn = safeGlobal("spawn")
+	if type(g_wait) == "function" then T.wait = g_wait else T.wait = function() return 0 end end
+	if type(g_spawn) == "function" then
+		T.spawn = g_spawn
+	else
+		T.spawn = function(f, ...)
+			local co = coroutine.create(f)
+			local ok, err = coroutine.resume(co, ...)
+			if not ok then warn("[COMPAT] spawn error:", tostring(err)) end
+			return co
+		end
+	end
+	T.cancel = function() end
+	T.delay  = function(t, f) return T.spawn(function() T.wait(t); f() end) end
+	T.source = "fallback (wait/spawn)"
+	return T
+end)()
+
+COMPAT.hookmetamethod   = type(hookmetamethod) == "function" and hookmetamethod or nil
+COMPAT.getrawmetatable  = type(getrawmetatable) == "function" and getrawmetatable or nil
+COMPAT.setreadonly      = type(setreadonly) == "function" and setreadonly or function() end
+COMPAT.checkcaller      = (type(checkcaller) == "function" and checkcaller)
+	or (type(issynapsefunction) == "function" and issynapsefunction)
+	or function() return false end
+
+local tw      = COMPAT.task.wait
+local tspawn  = COMPAT.task.spawn
+local tcancel = COMPAT.task.cancel
+local tdelay  = COMPAT.task.delay
+
+-- ============================================================================
+-- HEADER / CONSTANTS
+-- ============================================================================
+if not shared then
+	local ok = pcall(function() shared = {} end)
+	if not ok then warn("[Potent.KL] shared unavailable — script needs executor"); return end
+end
+
+local HUB_NAME           = "Potent.KL"
+local SCAN_INTERVAL      = 2.0
+local ESP_CYCLE          = 0.25
+local MOVE_THROTTLE      = 0.5
+local MOVE_MAX_DIST      = 500
+local SIG_HISTORY        = 8
+local SIG_REMOTE_CAP     = 64
+local DEBUG_LOG_CAP      = 256
+local RAYCAST_MAX_INPUT  = 12
+local SPEED_REASSERT     = 0.15
+
+local HUMANIZE_MIN_MS    = 180
+local HUMANIZE_MAX_MS    = 350
+local JITTER_SIGMA       = 0.25
+local RATE_TOKENS_PER_REMOTE = 10
+local RATE_REFILL_PER_SEC    = 6
+local SAFE_RADIUS_PLAYER = 60
+local HP_DROP_WINDOW     = 1.0
+local HP_DROP_THRESHOLD  = 0.4
+local TELEPORT_DETECT_STUDS       = 500
+local TELEPORT_SUPPRESS_AFTER_SPAWN = 3.0
+local SAFE_STOP_HP_ZERO_STREAK    = 3
+
+local CHAT_KEYWORDS = { "report", "admin", "hack", "ban", "macro", "bot", "reporting" }
+local KNOWN_QUEST   = { "quest", "giver" }
+local KNOWN_DUNGEON = { "dungeon", "raid", "portal" }
+local KNOWN_CHEST   = { "chest", "treasure", "crate" }
+local KNOWN_FRUIT   = { "fruit", "devil" }
+local KNOWN_BOSS    = { "boss", "king", "lord" }
+
+-- ============================================================================
+-- SERVICES
+-- ============================================================================
+local playersService     = game:GetService("Players")
+local runService         = game:GetService("RunService")
+local userInputService   = game:GetService("UserInputService")
+local replicatedStorage  = game:GetService("ReplicatedStorage")
+local workspaceService   = game:GetService("Workspace")
+local collectionService  = game:GetService("CollectionService")
+local virtualUser        = game:GetService("VirtualUser")
+local localPlayer        = playersService.LocalPlayer
+local playerGui          = localPlayer:WaitForChild("PlayerGui", 15)
+if not playerGui then warn("[Potent.KL] no PlayerGui"); return end
+
+-- ============================================================================
+-- MAID
+-- ============================================================================
+local Maid = {}
+Maid.__index = Maid
+function Maid.new() return setmetatable({ _tasks = {} }, Maid) end
+function Maid:add(t) table.insert(self._tasks, t) return t end
+function Maid:clean()
+	for _, t in ipairs(self._tasks) do
+		if typeof(t) == "Instance" then t:Destroy()
+		elseif typeof(t) == "RBXScriptConnection" then t:Disconnect()
+		elseif typeof(t) == "function" then t()
+		elseif typeof(t) == "table" and t.Destroy then t:Destroy() end
+	end
+	self._tasks = {}
+end
+local hubMaid = Maid.new()
+
+-- ============================================================================
+-- SHARED DEBUG / STATE
+-- ============================================================================
+shared.PotentKL_Debug = shared.PotentKL_Debug or { remotes = {}, tags = {}, log = {} }
+local debugRef = shared.PotentKL_Debug
+local debugEnv = COMPAT.getgenv()
+
+local state = {
+	character = nil, humanoidRootPart = nil, humanoid = nil,
+	farmEnabled = false, farmThread = nil,
+	espEnabled = false,
+	autoBossEnabled = false, autoChestEnabled = false, autoFruitEnabled = false,
+	autoSkillEnabled = false, antiAfkEnabled = true,
+	noclipEnabled = false, flyEnabled = false, hitboxEnabled = false,
+	speedEnabled = false, jumpEnabled = false,
+	speedValue = 16, jumpValue = 50,
+	hitboxMultiplier = 1.5,
+	flyConn = nil, flyVelocity = nil, flyAlign = nil, flyAttachment = nil,
+	remotes = {},
+	remoteSigs = {},
+	lastScanAt = 0,
+	entities = { mobs = {}, fruits = {}, chests = {}, quests = {}, dungeons = {}, bosses = {} },
+	espStore = {},
+	moveLastAt = setmetatable({}, { __mode = "k" }),
+	paused = false, pauseReason = nil,
+	rateBuckets = {},
+	hpHistory = {},
+	lastPos = nil,
+	hpZeroStreak = 0,
+	recentChatFlag = 0,
+	spawnGuardUntil = 0,
+}
+
+-- ============================================================================
+-- HELPERS
+-- ============================================================================
+local function anyMatch(nl, ms)
+	for _, m in ipairs(ms) do if nl:find(m, 1, true) then return true end end
+	return false
+end
+
+local function validHRP(obj)
+	if not obj then return nil end
+	return obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Handle")
+end
+
+local function nearest(targets, rootPos, maxDist)
+	local best, bestDist = nil, maxDist or math.huge
+	for _, obj in ipairs(targets) do
+		if obj and obj.Parent then
+			local hrp = validHRP(obj)
+			if hrp then
+				local d = (hrp.Position - rootPos).Magnitude
+				if d < bestDist then best, bestDist = obj, d end
+			end
+		end
+	end
+	return best, bestDist
+end
+
+local function describeArg(a)
+	local t = typeof(a)
+	if t == "Instance" then
+		local ok, path = pcall(function() return a:GetFullName() end)
+		local okP, alive = pcall(function() return a.Parent ~= nil end)
+		return ("Instance(%s, parent=%s)"):format(ok and path or "?", (okP and alive) and "alive" or "nil")
+	elseif t == "table" then
+		local parts, n = {}, 0
+		for k, v in pairs(a) do
+			n = n + 1
+			if n > 3 then parts[#parts + 1] = "…" break end
+			parts[#parts + 1] = ("%s=%s"):format(tostring(k), tostring(v))
+		end
+		return ("table{%s}"):format(table.concat(parts, ","))
+	elseif t == "Vector3" then
+		return ("Vector3(%.1f,%.1f,%.1f)"):format(a.X, a.Y, a.Z)
+	elseif t == "CFrame" then
+		return ("CFrame(%s)"):format(tostring(a.Position))
+	else
+		return ("%s(%s)"):format(t, tostring(a))
+	end
+end
+
+-- ============================================================================
+-- MOVEMENT (fly / moveNear)
+-- ============================================================================
+local FLY_CLASSES = { LinearVelocity = true, AlignOrientation = true, BodyVelocity = true, BodyGyro = true }
+local FLY_NAMES   = { PotentFlyAtt = true, PotentFlyVel = true, PotentFlyAlign = true }
+
+local function stopFly()
+	if state.flyConn then state.flyConn:Disconnect(); state.flyConn = nil end
+	if state.flyVelocity then state.flyVelocity:Destroy(); state.flyVelocity = nil end
+	if state.flyAlign then state.flyAlign:Destroy(); state.flyAlign = nil end
+	if state.flyAttachment then state.flyAttachment:Destroy(); state.flyAttachment = nil end
+end
+
+local function startFly()
+	if not state.humanoidRootPart then return end
+	stopFly()
+	local attach = Instance.new("Attachment")
+	attach.Name = "PotentFlyAtt"
+	attach.Parent = state.humanoidRootPart
+	state.flyAttachment = attach
+
+	local vel = Instance.new("LinearVelocity")
+	vel.Name = "PotentFlyVel"
+	vel.Attachment0 = attach
+	vel.MaxForce = math.huge
+	vel.VectorVelocity = Vector3.zero
+	vel.Parent = state.humanoidRootPart
+	state.flyVelocity = vel
+
+	local align = Instance.new("AlignOrientation")
+	align.Name = "PotentFlyAlign"
+	align.Attachment0 = attach
+	align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	align.MaxTorque = math.huge
+	align.Responsiveness = 200
+	align.Parent = state.humanoidRootPart
+	state.flyAlign = align
+
+	state.flyConn = runService.RenderStepped:Connect(function()
+		if not state.flyEnabled or not state.flyVelocity or not state.flyAlign then return end
+		local cam = workspaceService.CurrentCamera
+		if not cam then return end
+		state.flyVelocity.VectorVelocity = cam.CFrame.LookVector * 100
+		state.flyAlign.CFrame = cam.CFrame
+	end)
+end
+
+local function moveNear(target, stopDist)
+	if not state.humanoid or not state.humanoidRootPart then return false end
+	local hrp = validHRP(target)
+	if not hrp then return false end
+	local dist = (state.humanoidRootPart.Position - hrp.Position).Magnitude
+	if dist <= (stopDist or 6) then return true end
+	if dist > MOVE_MAX_DIST then return false end
+	local now = os.clock()
+	if now - (state.moveLastAt[target] or 0) < MOVE_THROTTLE then return false end
+	state.moveLastAt[target] = now
+	state.humanoid:MoveTo(hrp.Position)
+	return false
+end
+
+-- ============================================================================
+-- CHARACTER LIFECYCLE
+-- ============================================================================
+local function onCharacterAdded(character)
+	state.character = character
+	local hrp = character:FindFirstChild("HumanoidRootPart") or character:WaitForChild("HumanoidRootPart", 5)
+	local hum = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid", 5)
+	if not hrp or not hum then return end
+	state.humanoidRootPart = hrp
+	state.humanoid = hum
+	state.hpZeroStreak = 0
+	state.lastPos = nil
+	state.spawnGuardUntil = os.clock() + TELEPORT_SUPPRESS_AFTER_SPAWN
+	if state.speedEnabled then hum.WalkSpeed = state.speedValue end
+	if state.jumpEnabled then hum.JumpPower = state.jumpValue end
+	if state.noclipEnabled then
+		for _, p in ipairs(character:GetDescendants()) do
+			if p:IsA("BasePart") then p.CanCollide = false end
+		end
+	end
+	if state.flyEnabled then startFly() end
+end
+
+local function onCharacterRemoving()
+	stopFly()
+	state.character = nil; state.humanoidRootPart = nil; state.humanoid = nil
+	if state.farmThread then tcancel(state.farmThread); state.farmThread = nil end
+end
+
+if localPlayer.Character then onCharacterAdded(localPlayer.Character) end
+hubMaid:add(localPlayer.CharacterAdded:Connect(onCharacterAdded))
+hubMaid:add(localPlayer.CharacterRemoving:Connect(onCharacterRemoving))
+
+-- ============================================================================
+-- REMOTE REGISTRY
+-- ============================================================================
+local function registerRemote(remote)
+	local leaf = remote.Name:lower()
+	local list = state.remotes[leaf]
+	if not list then list = {}; state.remotes[leaf] = list end
+	for _, r in ipairs(list) do if r == remote then return end end
+	table.insert(list, remote)
+	debugRef.remotes[remote] = { name = remote.Name, path = remote:GetFullName(), class = remote.ClassName }
+end
+
+local function indexRemotes()
+	state.remotes = {}
+	for _, obj in ipairs(replicatedStorage:GetDescendants()) do
+		if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+			registerRemote(obj)
+		end
+	end
+end
+indexRemotes()
+hubMaid:add(replicatedStorage.DescendantAdded:Connect(function(d)
+	if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then registerRemote(d) end
+end))
+
+local function findRemoteByMode(mode, ...)
+	local needles = { ... }
+	local best, bestScore = nil, -1
+	for leaf, list in pairs(state.remotes) do
+		local nameMatch = false
+		for _, n in ipairs(needles) do
+			local nn = tostring(n):lower()
+			if mode == "exact" then
+				if leaf == nn then nameMatch = true break end
+			elseif mode == "prefix" then
+				if leaf:sub(1, #nn) == nn then nameMatch = true break end
+			else
+				if leaf:find(nn, 1, true) then nameMatch = true break end
+			end
+		end
+		if nameMatch then
+			for _, r in ipairs(list) do
+				if r.Parent then
+					local s = state.remoteSigs[r]
+					local score = (s and #s.history or 0) * 10 + 1
+					if score > bestScore then best, bestScore = r, score end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function findRemote(...)
+	return findRemoteByMode("contains", ...)
+end
+
+-- ============================================================================
+-- SIGNATURE STORE
+-- ============================================================================
+local function recordSig(remote, args)
+	local s = state.remoteSigs[remote]
+	if not s then
+		local count = 0
+		for _ in pairs(state.remoteSigs) do count = count + 1 end
+		if count >= SIG_REMOTE_CAP then return end
+		s = { history = {} }
+		state.remoteSigs[remote] = s
+	end
+	table.insert(s.history, { args = args, at = os.clock() })
+	if #s.history > SIG_HISTORY then table.remove(s.history, 1) end
+end
+
+local function pickStableSig(remote)
+	local s = state.remoteSigs[remote]
+	if not s or #s.history == 0 then return nil end
+	local valid = {}
+	for _, e in ipairs(s.history) do
+		local ok = true
+		for _, a in ipairs(e.args) do
+			if typeof(a) == "Instance" and not a.Parent then ok = false break end
+		end
+		if ok then table.insert(valid, e) end
+	end
+	if #valid == 0 then return nil end
+	local counts = {}
+	for _, e in ipairs(valid) do counts[#e.args] = (counts[#e.args] or 0) + 1 end
+	local bestN, bestC = 0, 0
+	for n, c in pairs(counts) do if c > bestC then bestN, bestC = n, c end end
+	for i = #valid, 1, -1 do
+		if #valid[i].args == bestN then return valid[i].args end
+	end
+	return nil
+end
+
+local function replayRemote(remote, ...)
+	if not remote or not remote.Parent then return end
+	local liveArgs = { ... }
+	local finalArgs = liveArgs
+	if #liveArgs == 0 then
+		finalArgs = pickStableSig(remote) or {}
+	end
+	pcall(function()
+		if remote:IsA("RemoteEvent") then
+			remote:FireServer(table.unpack(finalArgs))
+		elseif remote:IsA("RemoteFunction") then
+			remote:InvokeServer(table.unpack(finalArgs))
+		end
+	end)
+end
+
+-- ============================================================================
+-- NAMECALL HOOK (3 paths)
+-- ============================================================================
+local hookActive = false
+local originalNamecall
+
+local function __nc_handler(self, ...)
+	local method = getnamecallmethod()
+
+	if method == "FireServer" or method == "InvokeServer" then
+		local ok, isRemote = pcall(function()
+			return self:IsA("RemoteEvent") or self:IsA("RemoteFunction")
+		end)
+		if ok and isRemote then
+			local args = { ... }
+			recordSig(self, args)
+			table.insert(debugRef.log, {
+				at = os.clock(), name = self.Name,
+				path = self:GetFullName(), argc = #args,
+			})
+			if #debugRef.log > DEBUG_LOG_CAP then table.remove(debugRef.log, 1) end
+		end
+	end
+
+	if method == "Raycast" and state.hitboxEnabled then
+		local isWs = false
+		pcall(function() isWs = self.ClassName == "Workspace" end)
+		if isWs then
+			local origin, direction, params = ...
+			if typeof(direction) == "Vector3" and direction.Magnitude < RAYCAST_MAX_INPUT then
+				local newParams = params
+				if typeof(params) == "RaycastParams" then
+					local filters = {}
+					for _, f in ipairs(params.FilterDescendantsInstances or {}) do
+						table.insert(filters, f)
+					end
+					if state.character then
+						local hasChar = false
+						for _, f in ipairs(filters) do if f == state.character then hasChar = true break end end
+						if not hasChar then table.insert(filters, state.character) end
+					end
+					local p = RaycastParams.new()
+					p.FilterType = params.FilterType
+					p.FilterDescendantsInstances = filters
+					p.IgnoreWater = params.IgnoreWater
+					p.RespectCanCollide = params.RespectCanCollide
+					p.CollisionGroup = params.CollisionGroup
+					newParams = p
+				end
+				return originalNamecall(self, origin, direction * state.hitboxMultiplier, newParams)
+			end
+		end
+	end
+
+	return originalNamecall(self, ...)
+end
+
+local function tryHook()
+	if COMPAT.hookmetamethod and type(newcclosure) == "function" then
+		local ok, orig = pcall(function()
+			return COMPAT.hookmetamethod(game, "__namecall", COMPAT.newcclosure(__nc_handler))
+		end)
+		if ok and orig then
+			originalNamecall = orig
+			print("[COMPAT] hook: Path A OK")
+			return true
+		end
+	end
+	if COMPAT.hookmetamethod then
+		local ok, orig = pcall(function()
+			return COMPAT.hookmetamethod(game, "__namecall", __nc_handler)
+		end)
+		if ok and orig then
+			originalNamecall = orig
+			print("[COMPAT] hook: Path B OK")
+			return true
+		end
+	end
+	if COMPAT.getrawmetatable then
+		local ok, err = pcall(function()
+			local mt = COMPAT.getrawmetatable(game)
+			COMPAT.setreadonly(mt, false)
+			originalNamecall = mt.__namecall
+			mt.__namecall = COMPAT.newcclosure(__nc_handler)
+			COMPAT.setreadonly(mt, true)
+		end)
+		if ok and originalNamecall then
+			print("[COMPAT] hook: Path C OK")
+			return true
+		end
+		print("[COMPAT] hook: Path C failed:", tostring(err))
+	end
+	print("[COMPAT] hook: ALL PATHS FAILED — farm sẽ fire remote không arg")
+	return false
+end
+hookActive = tryHook()
+
+-- ============================================================================
+-- ENTITY SCAN
+-- ============================================================================
+local function fullScan()
+	local b = { mobs = {}, fruits = {}, chests = {}, quests = {}, dungeons = {}, bosses = {} }
+	for _, obj in ipairs(workspaceService:GetDescendants()) do
+		if obj:IsA("Model") then
+			local hum = obj:FindFirstChildOfClass("Humanoid")
+			local hrp = obj:FindFirstChild("HumanoidRootPart")
+			local nl = obj.Name:lower()
+			if hum and hrp and hum.Health > 0 and obj ~= state.character then
+				table.insert(b.mobs, obj)
+				if anyMatch(nl, KNOWN_BOSS) then table.insert(b.bosses, obj) end
+				if anyMatch(nl, KNOWN_QUEST) then table.insert(b.quests, obj) end
+			elseif anyMatch(nl, KNOWN_FRUIT) then
+				table.insert(b.fruits, obj)
+			elseif anyMatch(nl, KNOWN_CHEST) then
+				table.insert(b.chests, obj)
+			elseif anyMatch(nl, KNOWN_DUNGEON) then
+				table.insert(b.dungeons, obj)
+			end
+		elseif obj:IsA("Tool") and anyMatch(obj.Name:lower(), KNOWN_FRUIT) then
+			table.insert(b.fruits, obj)
+		end
+	end
+	for _, tag in ipairs({ "Quest", "Dungeon", "Boss" }) do
+		for _, inst in ipairs(collectionService:GetTagged(tag)) do
+			local key = tag == "Quest" and "quests" or tag == "Dungeon" and "dungeons" or "bosses"
+			table.insert(b[key], inst)
+		end
+	end
+	state.entities = b
+	state.lastScanAt = os.clock()
+	debugRef.tags = {
+		Quest = #collectionService:GetTagged("Quest"),
+		Dungeon = #collectionService:GetTagged("Dungeon"),
+		Boss = #collectionService:GetTagged("Boss"),
+	}
+end
+
+local function entities()
+	if os.clock() - state.lastScanAt >= SCAN_INTERVAL then fullScan() end
+	return state.entities
+end
+
+-- ============================================================================
+-- ESP
+-- ============================================================================
+local function ensureESP(target, color, label)
+	local e = state.espStore[target]
+	if e and e.Parent then
+		e.Adornee = validHRP(target)
+		return e
+	end
+	local hrp = validHRP(target)
+	if not hrp then return nil end
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "PotentESP"
+	bb.Size = UDim2.new(0, 160, 0, 28)
+	bb.AlwaysOnTop = true
+	bb.Adornee = hrp
+	bb.Parent = playerGui
+	local t = Instance.new("TextLabel")
+	t.Size = UDim2.new(1, 0, 1, 0)
+	t.BackgroundTransparency = 1
+	t.Text = label
+	t.TextColor3 = color
+	t.TextStrokeTransparency = 0
+	t.TextScaled = true
+	t.Parent = bb
+	state.espStore[target] = bb
+	return bb
+end
+
+local function syncESP()
+	if not state.espEnabled then
+		for t, g in pairs(state.espStore) do if g then g:Destroy() end; state.espStore[t] = nil end
+		return
+	end
+	local e = entities()
+	local wanted = {}
+	for _, m in ipairs(e.mobs) do if m.Parent then wanted[m] = { Color3.new(1, 0, 0), m.Name } end end
+	for _, o in ipairs(e.fruits) do if o.Parent then wanted[o] = { Color3.new(0, 1, 0), o.Name } end end
+	for _, o in ipairs(e.chests) do if o.Parent then wanted[o] = { Color3.new(1, 1, 0), o.Name } end end
+	for t, g in pairs(state.espStore) do
+		if not wanted[t] or not t.Parent then if g then g:Destroy() end; state.espStore[t] = nil end
+	end
+	for t, info in pairs(wanted) do ensureESP(t, info[1], info[2]) end
+end
+
+local espAccum = 0
+hubMaid:add(runService.Heartbeat:Connect(function(dt)
+	if not state.espEnabled then return end
+	espAccum = espAccum + dt
+	if espAccum < ESP_CYCLE then return end
+	espAccum = 0
+	syncESP()
+end))
+
+-- Speed reassert.
+local speedAccum = 0
+hubMaid:add(runService.Heartbeat:Connect(function(dt)
+	if not state.speedEnabled or not state.humanoid then return end
+	speedAccum = speedAccum + dt
+	if speedAccum < SPEED_REASSERT then return end
+	speedAccum = 0
+	if state.humanoid.WalkSpeed ~= state.speedValue then
+		state.humanoid.WalkSpeed = state.speedValue
+	end
+end))
+
+-- ============================================================================
+-- FARM LOOPS
+-- ============================================================================
+local function attackTarget(mob)
+	if not moveNear(mob, 5) then return end
+	replayRemote(findRemote("attack", "combat", "hit", "m1"))
+	if state.autoSkillEnabled then
+		local r = findRemote("skill1") or findRemote("skill") or findRemote("ability")
+		if r then replayRemote(r) end
+	end
+end
+
+local function farmLoop()
+	while state.farmEnabled do
+		tw(0.15)
+		if state.paused then continue end
+		if not state.humanoidRootPart then continue end
+		local e = entities()
+		local mob = nearest(e.mobs, state.humanoidRootPart.Position)
+		if mob then attackTarget(mob) end
+	end
+end
+
+local function toggleFarm(enabled)
+	state.farmEnabled = enabled
+	if enabled then
+		if state.farmThread then tcancel(state.farmThread) end
+		state.farmThread = tspawn(farmLoop)
+	else
+		if state.farmThread then tcancel(state.farmThread); state.farmThread = nil end
+	end
+end
+
+local function bossLoop()
+	while state.autoBossEnabled do
+		tw(0.25)
+		if state.paused then continue end
+		if not state.humanoidRootPart then continue end
+		local b = nearest(entities().bosses, state.humanoidRootPart.Position)
+		if b then attackTarget(b) end
+	end
+end
+
+local function chestLoop()
+	while state.autoChestEnabled do
+		tw(0.4)
+		if state.paused then continue end
+		if not state.humanoidRootPart then continue end
+		local c = nearest(entities().chests, state.humanoidRootPart.Position)
+		if c and moveNear(c, 4) then
+			replayRemote(findRemote("chest", "treasure", "open"))
+		end
+	end
+end
+
+local function fruitLoop()
+	while state.autoFruitEnabled do
+		tw(0.4)
+		if state.paused then continue end
+		if not state.humanoidRootPart then continue end
+		local f = nearest(entities().fruits, state.humanoidRootPart.Position)
+		if f and moveNear(f, 4) then
+			replayRemote(findRemote("fruit", "collect", "pickup"))
+		end
+	end
+end
+
+local extraLoops = {
+	boss  = { flag = "autoBossEnabled",  thread = nil, fn = bossLoop  },
+	chest = { flag = "autoChestEnabled", thread = nil, fn = chestLoop },
+	fruit = { flag = "autoFruitEnabled", thread = nil, fn = fruitLoop },
+}
+
+local function toggleExtraLoop(key, enabled)
+	local entry = extraLoops[key]
+	if not entry then return end
+	state[entry.flag] = enabled
+	if enabled then
+		if entry.thread then tcancel(entry.thread) end
+		entry.thread = tspawn(entry.fn)
+	else
+		if entry.thread then tcancel(entry.thread); entry.thread = nil end
+	end
+end
+
+-- ============================================================================
+-- ANTI-AFK
+-- ============================================================================
+hubMaid:add(localPlayer.Idled:Connect(function()
+	if not state.antiAfkEnabled then return end
+	virtualUser:CaptureController()
+	virtualUser:ClickButton2(Vector2.new())
+end))
+
+-- ============================================================================
+-- PATCH 4: JITTER / RATE-LIMIT / SAFE-TO-FIRE
+-- ============================================================================
+local function humanDelay()
+	local median = (HUMANIZE_MIN_MS + HUMANIZE_MAX_MS) / 2000
+	local u1 = math.random()
+	local u2 = math.random()
+	local z = math.sqrt(-2 * math.log(u1 + 1e-9)) * math.cos(2 * math.pi * u2)
+	return median * math.exp(JITTER_SIGMA * z)
+end
+
+local function rateAllow(leaf)
+	local b = state.rateBuckets[leaf]
+	local now = os.clock()
+	if not b then
+		b = { tokens = RATE_TOKENS_PER_REMOTE, last = now }
+		state.rateBuckets[leaf] = b
+	end
+	b.tokens = math.min(RATE_TOKENS_PER_REMOTE, b.tokens + (now - b.last) * RATE_REFILL_PER_SEC)
+	b.last = now
+	if b.tokens >= 1 then
+		b.tokens = b.tokens - 1
+		return true
+	end
+	return false
+end
+
+local function safeToFire()
+	if state.paused then return false end
+	if not state.humanoid or not state.humanoidRootPart then return false end
+
+	local now = os.clock()
+	table.insert(state.hpHistory, { hp = state.humanoid.Health, at = now })
+	while #state.hpHistory > 0 and now - state.hpHistory[1].at > HP_DROP_WINDOW do
+		table.remove(state.hpHistory, 1)
+	end
+	if #state.hpHistory >= 2 then
+		local first = state.hpHistory[1].hp
+		local last = state.hpHistory[#state.hpHistory].hp
+		if first > 0 and (first - last) / math.max(first, 1) > HP_DROP_THRESHOLD then
+			return false
+		end
+	end
+
+	local rootPos = state.humanoidRootPart.Position
+	for _, plr in ipairs(playersService:GetPlayers()) do
+		if plr ~= localPlayer and plr.Character then
+			local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+			if hrp and (hrp.Position - rootPos).Magnitude < SAFE_RADIUS_PLAYER then
+				return false
+			end
+		end
+	end
+
+	if os.clock() - state.recentChatFlag < 5 then return false end
+	return true
+end
+
+local _baseReplayRemote = replayRemote
+replayRemote = function(remote, ...)
+	if not remote or not remote.Parent then return end
+	local leaf = remote.Name:lower()
+	if not rateAllow(leaf) then return end
+	if not safeToFire() then return end
+	tw(humanDelay())
+	if not safeToFire() then return end
+	return _baseReplayRemote(remote, ...)
+end
+
+-- ============================================================================
+-- PATCH 5: SAFE-STOP
+-- ============================================================================
+local function safeStop(reason)
+	if state.paused then return end
+	state.paused = true
+	state.pauseReason = reason
+	state.farmEnabled = false
+	state.autoBossEnabled = false
+	state.autoChestEnabled = false
+	state.autoFruitEnabled = false
+	if state.farmThread then tcancel(state.farmThread); state.farmThread = nil end
+	for _, e in pairs(extraLoops) do
+		if e.thread then tcancel(e.thread); e.thread = nil end
+	end
+	warn(("[%s] SAFE-STOP: %s — PotentResume() để clear"):format(HUB_NAME, reason))
+end
+
+hubMaid:add(runService.Heartbeat:Connect(function()
+	if not state.humanoid or not state.humanoidRootPart then return end
+
+	if state.humanoid.Health <= 0 then
+		state.hpZeroStreak = state.hpZeroStreak + 1
+		if state.hpZeroStreak >= SAFE_STOP_HP_ZERO_STREAK then safeStop("hp-zero-streak") end
+	else
+		state.hpZeroStreak = 0
+	end
+
+	if os.clock() < (state.spawnGuardUntil or 0) then
+		state.lastPos = state.humanoidRootPart.Position
+		return
+	end
+	if state.humanoid.Health < state.humanoid.MaxHealth * 0.99 then
+		state.lastPos = state.humanoidRootPart.Position
+		return
+	end
+
+	if state.lastPos then
+		local d = (state.humanoidRootPart.Position - state.lastPos).Magnitude
+		if d > TELEPORT_DETECT_STUDS then safeStop(("teleport-detect d=%.0f"):format(d)) end
+	end
+	state.lastPos = state.humanoidRootPart.Position
+end))
+
+-- ============================================================================
+-- PATCH 5.1: CHAT FLAG (all speakers, incl. self)
+-- ============================================================================
+local function chatHasKeyword(msg)
+	local low = tostring(msg):lower()
+	for _, k in ipairs(CHAT_KEYWORDS) do
+		if low:find(k, 1, true) then return true end
+	end
+	return false
+end
+
+local function flagChat()
+	state.recentChatFlag = os.clock()
+end
+
+pcall(function()
+	local tcs = game:GetService("TextChatService")
+	if tcs and tcs.MessageReceived then
+		hubMaid:add(tcs.MessageReceived:Connect(function(m)
+			if chatHasKeyword(m.Text or "") then flagChat() end
+		end))
+	end
+end)
+
+pcall(function()
+	if playersService.PlayerChatted then
+		hubMaid:add(playersService.PlayerChatted:Connect(function(_, msg)
+			if chatHasKeyword(msg) then flagChat() end
+		end))
+	end
+end)
+
+pcall(function()
+	hubMaid:add(localPlayer.Chatted:Connect(function(msg)
+		if chatHasKeyword(msg) then flagChat() end
+	end))
+end)
+
+-- ============================================================================
+-- MANUAL RESUME
+-- ============================================================================
+debugEnv.PotentResume = function()
+	state.paused = false
+	state.pauseReason = nil
+	state.hpZeroStreak = 0
+	state.rateBuckets = {}
+	state.spawnGuardUntil = os.clock() + TELEPORT_SUPPRESS_AFTER_SPAWN
+	state.lastPos = nil
+	print(("[%s] resumed"):format(HUB_NAME))
+end
+
+-- ============================================================================
+-- DEBUG DUMPS
+-- ============================================================================
+local function printSigForRemote(r)
+	local s = state.remoteSigs[r]
+	print(("  %s  fires=%d"):format(r:GetFullName(), s and #s.history or 0))
+	if s and #s.history > 0 then
+		local last = s.history[#s.history]
+		for i, a in ipairs(last.args) do
+			print(("    last[%d] %s"):format(i, describeArg(a)))
+		end
+		local stable = pickStableSig(r)
+		if stable then
+			print(("    stable(%d):"):format(#stable))
+			for i, a in ipairs(stable) do
+				print(("      [%d] %s"):format(i, describeArg(a)))
+			end
+		end
+	end
+end
+
+debugEnv.PotentDumpRemotes = function()
+	local n = 0
+	for _ in pairs(state.remotes) do n = n + 1 end
+	print(("[%s] remote registry: %d leaves"):format(HUB_NAME, n))
+	for leaf, list in pairs(state.remotes) do
+		for _, r in ipairs(list) do
+			local s = state.remoteSigs[r]
+			print(("  %-50s fires=%d"):format(r:GetFullName(), s and #s.history or 0))
+		end
+	end
+end
+
+debugEnv.PotentDumpEntities = function()
+	local e = entities()
+	print(("[%s] entity buckets"):format(HUB_NAME))
+	for k, v in pairs(e) do print(("  %-10s %d"):format(k, #v)) end
+end
+
+debugEnv.PotentDumpSig = function(needle)
+	local n = tostring(needle):lower()
+	local matched = {}
+	for leaf, list in pairs(state.remotes) do
+		if leaf:find(n, 1, true) then
+			for _, r in ipairs(list) do table.insert(matched, r) end
+		end
+	end
+	print(("[%s] contains dump: %s (%d remote)"):format(HUB_NAME, needle, #matched))
+	for _, r in ipairs(matched) do printSigForRemote(r) end
+end
+
+debugEnv.PotentDumpSigExact = function(name)
+	local n = tostring(name):lower()
+	local matched = {}
+	for _, list in pairs(state.remotes) do
+		for _, r in ipairs(list) do
+			if r.Name:lower() == n then table.insert(matched, r) end
+		end
+	end
+	print(("[%s] exact dump: %s (%d remote)"):format(HUB_NAME, name, #matched))
+	for _, r in ipairs(matched) do printSigForRemote(r) end
+end
+
+debugEnv.PotentDumpCompat = function()
+	print(("[%s] compat"):format(HUB_NAME))
+	print("  executor           =", COMPAT.executor)
+	print("  newcclosure        =", COMPAT.newcclosureSource)
+	print("  getgenv            =", (function()
+		if type(getgenv) == "function" then return "native" end
+		if type(getfenv) == "function" then return "getfenv fallback" end
+		return "_G fallback"
+	end)())
+	print("  gethui             =", (function()
+		if type(gethui) == "function" then
+			local ok, h = pcall(gethui)
+			if ok and h then return "native" end
+		end
+		return "PlayerGui fallback"
+	end)())
+	print("  task               =", COMPAT.task.source or "unknown")
+	print("  task.wait          =", type(COMPAT.task.wait)  == "function" and "ok" or "nil")
+	print("  task.spawn         =", type(COMPAT.task.spawn) == "function" and "ok" or "nil")
+	print("  task.delay         =", type(COMPAT.task.delay) == "function" and "ok" or "nil")
+	print("  task.cancel        =", type(COMPAT.task.cancel)== "function" and "ok" or "nil")
+	print("  hookmetamethod     =", COMPAT.hookmetamethod  and "available" or "missing")
+	print("  getrawmetatable    =", COMPAT.getrawmetatable and "available" or "missing")
+	print("  hookActive         =", tostring(hookActive))
+end
+
+-- ============================================================================
+-- SELFTEST
+-- ============================================================================
+local function selftest()
+	local pass, fail = 0, 0
+	local function check(name, ok, detail)
+		if ok then pass = pass + 1; print(("  PASS %s"):format(name))
+		else fail = fail + 1; print(("  FAIL %s — %s"):format(name, tostring(detail))) end
+	end
+
+	print(("[%s] selftest (hookActive=%s, executor=%s)"):format(HUB_NAME, tostring(hookActive), COMPAT.executor))
+	check("getgenv resolves", type(debugEnv) == "table", type(debugEnv))
+
+	local badKey = nil
+	for k in pairs(state.remotes) do if k ~= k:lower() then badKey = k break end end
+	check("remote keys lowercase", badKey == nil, badKey)
+
+	local emptyLeaf = nil
+	for k, v in pairs(state.remotes) do if #v == 0 then emptyLeaf = k break end end
+	check("no empty leaf list", emptyLeaf == nil, emptyLeaf)
+
+	local overCap = nil
+	for r, s in pairs(state.remoteSigs) do
+		if #s.history > SIG_HISTORY then overCap = r:GetFullName() break end
+	end
+	check("sig history ≤ cap", overCap == nil, overCap)
+
+	local staleStable = nil
+	for r in pairs(state.remoteSigs) do
+		local st = pickStableSig(r)
+		if st then
+			for _, a in ipairs(st) do
+				if typeof(a) == "Instance" and not a.Parent then
+					staleStable = r:GetFullName() break
+				end
+			end
+		end
+		if staleStable then break end
+	end
+	check("stable sig has no dead Instance", staleStable == nil, staleStable)
+
+	local anyLeaf, anyRemote
+	for k, v in pairs(state.remotes) do
+		if #v > 0 and v[1].Parent then anyLeaf, anyRemote = k, v[1] break end
+	end
+	if anyLeaf then
+		local exact = findRemoteByMode("exact", anyLeaf)
+		local prefix = findRemoteByMode("prefix", anyLeaf:sub(1, math.min(4, #anyLeaf)))
+		local contains = findRemoteByMode("contains", anyLeaf:sub(1, math.min(3, #anyLeaf)))
+		check("findRemoteByMode exact returns live remote",
+			exact ~= nil and exact.Parent ~= nil,
+			exact and exact:GetFullName() or "nil")
+		check("findRemoteByMode prefix returns live remote",
+			prefix ~= nil and prefix.Parent ~= nil, anyLeaf)
+		check("findRemoteByMode contains returns live remote",
+			contains ~= nil and contains.Parent ~= nil, anyLeaf)
+	else
+		print("  SKIP findRemoteByMode (no populated leaf yet — play one M1 and rerun)")
+	end
+
+	local function orphanCount()
+		if not state.character then return 0 end
+		local n = 0
+		for _, d in ipairs(state.character:GetDescendants()) do
+			if FLY_CLASSES[d.ClassName] or FLY_NAMES[d.Name] then n = n + 1 end
+		end
+		for _, ref in ipairs({ state.flyAttachment, state.flyVelocity, state.flyAlign }) do
+			if ref and ref.Parent then n = n + 1 end
+		end
+		return n
+	end
+	local wasFly = state.flyEnabled
+	if wasFly then stopFly() end
+	local after = orphanCount()
+	check("stopFly leaves no orphan", after == 0, ("after=%d"):format(after))
+	if wasFly then startFly() end
+
+	local deadEnt = 0
+	for _, bucket in pairs(state.entities) do
+		for _, inst in ipairs(bucket) do if not inst.Parent then deadEnt = deadEnt + 1 end end
+	end
+	check("entity cache has ≤2 dead refs", deadEnt <= 2, ("dead=%d"):format(deadEnt))
+
+	print(("[%s] selftest: %d pass, %d fail"):format(HUB_NAME, pass, fail))
+	return fail == 0
+end
+debugEnv.PotentSelftest = selftest
+
+-- ============================================================================
+-- UI & ENTRY
+-- ============================================================================
+local screenGui
+local function onErr(err)
+	warn("========================================")
+	warn(("[%s] INIT ERROR: %s"):format(HUB_NAME, tostring(err)))
+	warn(debug.traceback())
+	warn("========================================")
+end
+
+xpcall(function()
+	screenGui = Instance.new("ScreenGui")
+	screenGui.Name = HUB_NAME .. "_UI"
+	screenGui.ResetOnSpawn = false
+	screenGui.Parent = COMPAT.gethui() or playerGui
+	hubMaid:add(screenGui)
+
+	local mainFrame = Instance.new("Frame")
+	mainFrame.Size = UDim2.new(0, 300, 0, 600)
+	mainFrame.Position = UDim2.new(0, 10, 0, 10)
+	mainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+	mainFrame.BorderSizePixel = 0
+	mainFrame.Active = true
+	mainFrame.Draggable = true
+	mainFrame.Parent = screenGui
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, 0, 0, 28)
+	title.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+	title.Text = "Potent // King Legacy"
+	title.TextColor3 = Color3.new(1, 1, 1)
+	title.Font = Enum.Font.SourceSansBold
+	title.TextSize = 15
+	title.Parent = mainFrame
+
+	local scroll = Instance.new("ScrollingFrame")
+	scroll.Size = UDim2.new(1, 0, 1, -28)
+	scroll.Position = UDim2.new(0, 0, 0, 28)
+	scroll.BackgroundTransparency = 1
+	scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	scroll.ScrollBarThickness = 4
+	scroll.Parent = mainFrame
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 4)
+	layout.Parent = scroll
+
+	local function makeToggle(name, default, cb, guardPaused)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, -10, 0, 30)
+		b.BackgroundColor3 = default and Color3.fromRGB(0, 120, 0) or Color3.fromRGB(60, 60, 60)
+		b.Text = name .. (default and " [ON]" or " [OFF]")
+		b.TextColor3 = Color3.new(1, 1, 1)
+		b.Font = Enum.Font.SourceSans
+		b.TextSize = 13
+		b.Parent = scroll
+		local on = default
+		b.MouseButton1Click:Connect(function()
+			local willTurnOn = not on
+			if guardPaused and state.paused and willTurnOn then
+				warn(("[%s] paused (%s) — PotentResume() trước"):format(HUB_NAME, tostring(state.pauseReason)))
+				return
+			end
+			on = not on
+			b.BackgroundColor3 = on and Color3.fromRGB(0, 120, 0) or Color3.fromRGB(60, 60, 60)
+			b.Text = name .. (on and " [ON]" or " [OFF]")
+			cb(on)
+		end)
+	end
+
+	local function makeSlider(name, min, max, default, cb)
+		local c = Instance.new("Frame")
+		c.Size = UDim2.new(1, -10, 0, 48)
+		c.BackgroundTransparency = 1
+		c.Parent = scroll
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, 0, 0, 20)
+		lbl.BackgroundTransparency = 1
+		lbl.Text = name .. ": " .. default
+		lbl.TextColor3 = Color3.new(1, 1, 1)
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Font = Enum.Font.SourceSans
+		lbl.TextSize = 13
+		lbl.Parent = c
+		local track = Instance.new("TextButton")
+		track.Size = UDim2.new(1, 0, 0, 18)
+		track.Position = UDim2.new(0, 0, 0, 24)
+		track.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+		track.Text = ""
+		track.Parent = c
+		local fill = Instance.new("Frame")
+		fill.Size = UDim2.new((default - min) / (max - min), 0, 1, 0)
+		fill.BackgroundColor3 = Color3.fromRGB(0, 120, 0)
+		fill.BorderSizePixel = 0
+		fill.Parent = track
+		local drag = false
+		track.InputBegan:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 then drag = true end end)
+		track.InputEnded:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 then drag = false end end)
+		userInputService.InputChanged:Connect(function(i)
+			if drag and i.UserInputType == Enum.UserInputType.MouseMovement then
+				local rx = math.clamp((i.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+				local v = math.floor(min + (max - min) * rx)
+				fill.Size = UDim2.new(rx, 0, 1, 0)
+				lbl.Text = name .. ": " .. v
+				cb(v)
+			end
+		end)
+	end
+
+	makeToggle("Auto Farm",  false, toggleFarm,                                   true)
+	makeToggle("Auto Boss",  false, function(v) toggleExtraLoop("boss",  v) end,  true)
+	makeToggle("Auto Chest", false, function(v) toggleExtraLoop("chest", v) end,  true)
+	makeToggle("Auto Fruit", false, function(v) toggleExtraLoop("fruit", v) end,  true)
+	makeToggle("Auto Skill", false, function(v) state.autoSkillEnabled = v end)
+	makeToggle("ESP",        false, function(v) state.espEnabled = v end)
+	makeToggle("Anti-AFK",   true,  function(v) state.antiAfkEnabled = v end)
+	makeToggle("Noclip",     false, function(v)
+		state.noclipEnabled = v
+		if state.character then
+			for _, p in ipairs(state.character:GetDescendants()) do
+				if p:IsA("BasePart") then p.CanCollide = not v end
+			end
+		end
+	end)
+	makeToggle("Fly", false, function(v)
+		state.flyEnabled = v
+		if v then startFly() else stopFly() end
+	end)
+	makeToggle("Hitbox (Raycast)", false, function(v) state.hitboxEnabled = v end)
+
+	makeSlider("Speed", 16, 200, 16, function(v)
+		state.speedValue = v
+		state.speedEnabled = v > 16
+		if state.humanoid then state.humanoid.WalkSpeed = v end
+	end)
+	makeSlider("Jump", 50, 300, 50, function(v)
+		state.jumpValue = v
+		state.jumpEnabled = v > 50
+		if state.humanoid then state.humanoid.JumpPower = v end
+	end)
+	makeSlider("Hitbox Mult", 100, 400, 150, function(v) state.hitboxMultiplier = v / 100 end)
+
+	tdelay(1, indexRemotes)
+	tdelay(3, function() pcall(selftest) end)
+
+	hubMaid:add(function()
+		toggleFarm(false)
+		for _, e in pairs(extraLoops) do
+			if e.thread then tcancel(e.thread); e.thread = nil end
+			state[e.flag] = false
+		end
+		state.espEnabled = false
+		stopFly()
+		for _, gui in pairs(state.espStore) do if gui then gui:Destroy() end end
+		state.espStore = {}
+		if screenGui then screenGui:Destroy() end
+	end)
+end, onErr)
+
+print(("[%s] Loaded (hookActive=%s, executor=%s). M1 vài cái → PotentDumpRemotes() → PotentDumpSig(\"attack\") → bật farm. Selftest at t+3s. Safe-stop → PotentResume().")
+	:format(HUB_NAME, tostring(hookActive), COMPAT.executor))
